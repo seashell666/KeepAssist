@@ -78,6 +78,18 @@ public class MainHook implements IXposedHookLoadPackage {
      * 从「搜索」点进来 = 只是在挑课、加想练，绝不能自动开练。
      */
     static String sPrevActName = null;
+    /** 上一个前台页面的实例（用来判断它当时是不是停在「练过」tab） */
+    static java.lang.ref.WeakReference<Activity> sPrevActRef = null;
+
+    /**
+     * 「快车道」：从「练过」列表或「已下载课程」点课程进来时，
+     * 计时从**点击那一刻**起算，不等页面稳定、不等加想练、不等下载派发。
+     * 想练页第一次点进去仍是原来的完整慢流程（要下载、要加想练，急不得）。
+     */
+    static boolean sFastLane = false;
+    static long    sFastClickT = 0;
+    /** armIdle 当前这轮是不是快车道 */
+    static boolean sArmFast = false;
     static long     sBootT = 0;
     static volatile boolean sColdNavDone = false;
     /**
@@ -406,6 +418,10 @@ public class MainHook implements IXposedHookLoadPackage {
         hookTouch();
         hookPause();
         hookIntentLog();
+        // 上次训练中进程被杀 / 关机，EPS 的 idle 可能还停在关的状态：开机自检补还一次。
+        sFastLane = false;
+        sArmFast = false;
+        recoverEpsIdle();
     }
 
     // ------------------------------------------------- 开屏即直达（核心加速）
@@ -560,7 +576,10 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (!KEEP.equals(a.getPackageName())) return;
                     ensureMain();
                     sCtx = a.getApplicationContext();
-                    if (sCur != null && sCur != a) sPrevActName = sCur.getClass().getName();
+                    if (sCur != null && sCur != a) {
+                        sPrevActName = sCur.getClass().getName();
+                        sPrevActRef = new java.lang.ref.WeakReference<Activity>(sCur);
+                    }
                     sCur = a;
                     Cfg.refresh();     // 15 秒节流，改了配置最多等这么久生效
                     markResumed(a);
@@ -1002,6 +1021,8 @@ public class MainHook implements IXposedHookLoadPackage {
                         // 避免「假息屏」的亮度留在栈里的旧实例上
                         sSleeping = false;
                         wakeWindow(a);
+                        // 同时把「自动超级省电」的闲置息屏开关还回去（训练期间是关的）
+                        restoreEpsIdle("training pause");
                     }
                 }
             });
@@ -1835,8 +1856,40 @@ public class MainHook implements IXposedHookLoadPackage {
         sLastTouch = now;
         sWantHoldCnt = 0;
         sWantBusy = false;
+
+        // —— 快车道判定 ——
+        // 主路径：点课程那一刻就在 startActivity hook 里记了时间（真正的"点击起算"）。
+        // 兜底 1：Keep 有些入口是用 Adapter/Fragment 的 Context 起 Activity 的，
+        //         Activity 的 startActivity 根本拦不到 —— 但详情页 Intent 里自带来源标记
+        //         （练过页 = my_practiced_courses，已下载课程 = page_course_download），
+        //         认这个标记最稳。
+        // 兜底 2：上一页是「我的课程」且停在「练过」tab。
+        if (!sFastLane) {
+            String src = intentSourceTag(a);
+            if (src != null && (src.contains("my_practiced_courses")
+                    || src.contains("page_course_download"))) {
+                sFastLane = true;
+                sFastClickT = now;
+                log("fast lane: fallback <- intent src=" + src);
+            }
+        }
+        if (!sFastLane && sPrevActRef != null) {
+            Activity pa = sPrevActRef.get();
+            if (pa != null && COURSE.equals(pa.getClass().getName()) && doneTabSelected(pa)) {
+                sFastLane = true;
+                sFastClickT = now;
+                log("fast lane: fallback <- prev course page (练过)");
+            }
+        }
+        if (sFastLane && now - sFastClickT > 6000) {
+            log("fast lane: stale flag, drop");
+            sFastLane = false;
+        }
+
         installTouchSpy(a);
-        armAutoWant(a);
+        // 练过的课不需要「加想练」，快车道里直接跳过，免得在页面上多一次点击
+        if (!sFastLane) armAutoWant(a);
+        else log("fast lane: skip auto-want");
 
         // 刚练完回到详情页（点红色方块结束、或从总结页返回）绝不能再自动开练，
         // 否则就成"练完→回详情页→2 秒→又被推进训练"的死循环。
@@ -1849,6 +1902,7 @@ public class MainHook implements IXposedHookLoadPackage {
         long endGuard = sameAsJustTrained ? 60000L : 8000L;
         if (sinceEnd < endGuard) {
             sUserTookOver = true;
+            sFastLane = false;
             log("detail: just trained " + (sinceEnd / 1000) + "s ago"
                     + (sameAsJustTrained ? " (same course)" : " (other course)")
                     + " -> auto-GO off");
@@ -1859,6 +1913,7 @@ public class MainHook implements IXposedHookLoadPackage {
         // 为了下载而自己打开的详情页：绝不自动开练，下完就走
         if (sAutoDlCid != null && sAutoDlCid.equals(sDetailCourseId)) {
             sUserTookOver = true;
+            sFastLane = false;
             log("detail: auto-download page -> auto-GO off");
             maybeAutoDownload(a);
             return;
@@ -1869,25 +1924,41 @@ public class MainHook implements IXposedHookLoadPackage {
         // 这里只做「加想练」，下载和开练都等他真点 GO 再说。
         if (sPrevActName != null && sPrevActName.contains("Search")) {
             sUserTookOver = true;
+            sFastLane = false;
             log("detail: from search -> auto-GO off (want only)");
             return;
         }
 
         if (!Cfg.autoGo) {
             sUserTookOver = true;
+            sFastLane = false;
             log("detail: auto-GO disabled by config");
             maybeAutoDownload(a);
             return;
         }
 
-        log("detail resumed -> auto-GO armed (" + (detailIdleMs() / 1000) + "s)");
-        armIdle(detailIdleMs(), false);
+        if (sFastLane) {
+            long elapsed = sFastClickT > 0 ? now - sFastClickT : 0;
+            // 快车道就是要"点了就进"：给详情页 0.6 秒把 GO 按钮画出来，
+            // 到点还找不到按钮，tapGoFast 会每 220ms 重试，不会点到别处。
+            // 慢流程仍然尊重用户设置的那 1~2 秒。
+            long wait = Math.min(detailIdleMs() - elapsed, 600L);
+            if (wait < 0) wait = 0;
+            log("detail fast lane: click->resume " + elapsed + "ms, wait " + wait + "ms");
+            sArmFast = true;
+            armIdle(wait, false);
+        } else {
+            log("detail resumed -> auto-GO armed (" + (detailIdleMs() / 1000) + "s)");
+            sArmFast = false;
+            armIdle(detailIdleMs(), false);
+        }
 
         // 进详情页就并行把下载派发出去（面板是透明的，用户看不到）。
         // 为什么要提前：用户点 GO 进训练后，下载只能靠 Keep 自己的下载器在后台跑；
         // 等"练完回列表页再补下"要 15 秒 + 8 秒不动，实测用户早就退出 App 了，
         // 表现就是"训练了但根本没下载"。
-        if (Cfg.autoDl && sDetailCourseId != null) {
+        // 快车道例外：开面板会抢焦点、拖慢进训练；练过的课靠"进训练就入队 + 队列泵"后台补。
+        if (!sFastLane && Cfg.autoDl && sDetailCourseId != null) {
             final String dlCid = sDetailCourseId;
             sMain.postDelayed(new Runnable() {
                 public void run() {
@@ -1904,6 +1975,54 @@ public class MainHook implements IXposedHookLoadPackage {
         // 实测 4.5~6 秒才真正进训练。用户要的是"2 秒就进去"，下载完全可以晚点做。
         // 现在的顺序是：2 秒 → 进训练（训练时 Keep 自己边播边缓存）
         // → 练完入队 → 回到列表页时由队列泵补下并核对 download.db。
+    }
+
+    /**
+     * 详情页 Intent 里的来源标记（练过页 / 已下载课程页）。
+     * Keep 的入口有时从 Adapter 的 Context 起 Activity，拦不到 startActivity，
+     * 但 Intent 一定带 sourceType / source / trainingTrace 这些字符串。
+     */
+    String intentSourceTag(Activity a) {
+        try {
+            android.content.Intent it = a.getIntent();
+            if (it == null || it.getExtras() == null) return null;
+            StringBuilder sb = new StringBuilder();
+            for (String k : it.getExtras().keySet()) {
+                Object v = it.getExtras().get(k);
+                if (!(v instanceof String)) continue;
+                String s = (String) v;
+                if (s.contains("my_practiced_courses") || s.contains("page_course_download")) {
+                    if (sb.length() > 0) sb.append(',');
+                    sb.append(s);
+                }
+            }
+            return sb.length() == 0 ? null : sb.toString();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 当前「我的课程」页面是不是停在「练过」tab。
+     * 只有练过（以及已下载课程）才配走快车道：那些课都练过、大概率也下载过，
+     * 没必要为"页面稳定 / 加想练 / 派发下载"再等两三秒。
+     */
+    boolean doneTabSelected(Activity a) {
+        try {
+            View root = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (root == null) return false;
+            View v = findView(root, new Match() {
+                public boolean m(View x) {
+                    if (!(x instanceof android.widget.TextView)) return false;
+                    CharSequence t = ((android.widget.TextView) x).getText();
+                    return t != null && "练过".contentEquals(t) && x.isSelected();
+                }
+            });
+            return v != null;
+        } catch (Throwable t) {
+            log("doneTabSelected fail " + t);
+            return false;
+        }
     }
 
     // ---------------------------- 自动加入「想练」
@@ -2174,6 +2293,12 @@ public class MainHook implements IXposedHookLoadPackage {
         // 不会触发，课就再也不会进队列（实测就是这样丢掉下载的）。
         markTrainingQueued();
         installTouchSpy(a);
+        // 快车道标记到这里就作废（已经进训练了）
+        sFastLane = false;
+        sArmFast = false;
+        // 训练期间临时关掉「自动超级省电」的闲置息屏，否则 7 分 27 秒会把训练页顶掉。
+        // 延迟半秒执行，不和进训练的过场动画抢资源。
+        scheduleEpsIdleOff();
         // 训练是唯一真正会出声的环节（教练语音 / 节拍 / 提示音全走 STREAM_MUSIC）。
         // 进训练页这一刻就强制压到目标音量，不等 1.2 秒的轮询。
         if (Cfg.volLock && Cfg.volTarget >= 0 && mediaVol() != Cfg.volTarget) {
@@ -2228,6 +2353,15 @@ public class MainHook implements IXposedHookLoadPackage {
                     fakeSleep(a);
                 } else {
                     if (!DETAIL.equals(cn) || sGoTapped || sUserTookOver) return;
+                    // —— 快车道：练过 / 已下载课程点进来的课 ——
+                    // 计时从点击那一刻已经起算，其余几道保险全部跳过：
+                    // 不等加想练、不等下载派发，只认 GO 按钮一出现就点。
+                    if (sArmFast) {
+                        log("fast lane GO (skip want/download gates)");
+                        sGoTapped = true;
+                        tapGoFast(a, 0);
+                        return;
+                    }
                     // 「加想练」还没处理完就别急着点 GO：2 秒窗口里经常是
                     // 刚点完想练、状态还没回写就跳进训练，结果想练根本没加上。
                     // 只顺延 1 次（1.2 秒）—— 再长用户就能感觉到"不是 2 秒了"。
@@ -2372,6 +2506,60 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /**
+     * 只点真正的 GO 按钮，不做坐标兜底。
+     * 快车道用：详情页可能还在加载，坐标兜底会点在骨架屏上（误触风险），
+     * 所以找不到按钮就返回 false，让调用方 220ms 后再试一次。
+     */
+    boolean tapGoOnly(Activity a) {
+        try {
+            final int idStart = a.getResources().getIdentifier("startContainer", "id", KEEP);
+            View root = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (root == null || idStart == 0) return false;
+            View cell = findView(root, new Match() {
+                public boolean m(View v) {
+                    return v.getClass().getName().contains("Detail8GoCellView") && v.isShown();
+                }
+            });
+            if (cell == null) return false;
+            View btn = findView(cell, new Match() {
+                public boolean m(View v) { return v.getId() == idStart; }
+            });
+            if (btn == null || !btn.isShown() || !btn.isClickable()) return false;
+            boolean ok = btn.performClick();
+            log("  fast tapGo performClick -> " + ok);
+            return ok;
+        } catch (Throwable t) {
+            log("fast tapGo fail " + t);
+            return false;
+        }
+    }
+
+    /**
+     * 快车道点 GO：找不到按钮就每 220ms 再试；点中了就等 700ms 看是否已经跳走，
+     * 没跳走才补点 —— 避免连点两下把训练页开两次。
+     * 用户碰了屏幕（sUserTookOver）或离开了详情页就立刻停。
+     */
+    void tapGoFast(final Activity a, final int attempt) {
+        if (attempt >= 12) { log("fast GO give up"); return; }
+        if (sUserTookOver) { log("fast GO cancelled by touch"); return; }
+        boolean ok = tapGoOnly(a);
+        log("fast GO try#" + (attempt + 1) + " ok=" + ok);
+        final long nextDelay = ok ? 700 : 220;
+        sMain.postDelayed(new Runnable() {
+            public void run() {
+                Activity cur = sCur;
+                if (cur == null) return;
+                if (!DETAIL.equals(cur.getClass().getName())) {
+                    log("fast GO confirmed (left detail)");
+                    return;
+                }
+                if (anyDialogShowing()) { log("fast GO aborted (dialog opened)"); return; }
+                tapGoFast(cur, attempt + 1);
+            }
+        }, nextDelay);
+    }
+
+    /**
      * 息屏。模块跑在 Keep 进程里（普通 uid），没有 DEVICE_POWER 权限，
      * PowerManager.goToSleep 会被拒，只能借 root 注入 KEYCODE_SLEEP(223)。
      * 必须放子线程：waitFor 会阻塞，主线程卡住就整个 UI 冻了。
@@ -2430,6 +2618,129 @@ public class MainHook implements IXposedHookLoadPackage {
                 } catch (Throwable t) { log(tag + " su fail " + t); }
             }
         }, "KeepAssist-" + tag).start();
+    }
+
+    // ================= 训练期关闭「自动超级省电」的闲置息屏 =================
+
+    /**
+     * 「自动超级省电」(ExtremePowerSaver) 的闲置判别：每 447 秒（7 分 27 秒）
+     * 从触屏设备读一个真实触摸事件。读不到就判定"没人碰过" → 按 HOME 回桌面
+     * → 注入 SLEEP 真息屏。训练时我们的「假息屏」只是把窗口亮度压 0、系统电源
+     * 状态仍是 Awake，它看到的永远是"屏幕亮着"，于是练到 7 分 27 秒就把训练页顶掉。
+     *
+     * 试过"往触屏设备写假触摸"，实测它的 dd 一个字节都读不到（它只认真实硬件触摸，
+     * 还特意排除了 uinput 虚拟设备），那条路走不通。
+     *
+     * 现在改用它自己的开关：它的「闲置息屏」就是配置文件里一行 idle=1/0，
+     * 它 App 里勾选/取消做的也是"改这一行 + 重启守护进程"。我们训练开始时
+     * 照它的规矩关掉（备份原配置 → idle=0 → 重启守护），离开训练页立刻原样还回。
+     * EPS 的代码一行不改，它的充电退出 / 息屏归位 / NFC 屏蔽照常。
+     */
+    static final String EPS_SCRIPT = "/data/adb/service.d/eps_charge_watch.sh";
+    static final String EPS_CFG = "/data/local/tmp/eps_charge_watch.cfg";
+    static final String EPS_CFG_BAK = "/data/local/tmp/eps_charge_watch.cfg.ka_bak";
+    static final String EPS_PID = "/data/local/tmp/eps_charge_watch.pid";
+    static final String EPS_IDLE_PID = "/data/local/tmp/eps_charge_watch.idle.pid";
+    static final String EPS_RESET_PID = "/data/local/tmp/eps_charge_watch.reset.pid";
+    static final String EPS_HOLD = "/data/local/tmp/eps_charge_watch.hold";
+
+    /** 停掉 EPS 守护（连同 idle / reset 两个子进程，跟它 App 里的 stop() 一致）。 */
+    static final String EPS_STOP_CMD =
+            "i=$(cat " + EPS_IDLE_PID + " 2>/dev/null); [ -n \"$i\" ] && kill -9 $i 2>/dev/null; " +
+            "r=$(cat " + EPS_RESET_PID + " 2>/dev/null); [ -n \"$r\" ] && kill -9 $r 2>/dev/null; " +
+            "rm -f " + EPS_HOLD + "; " +
+            "m=$(cat " + EPS_PID + " 2>/dev/null); " +
+            "if [ -n \"$m\" ] && kill -0 $m 2>/dev/null; then kill $m 2>/dev/null; n=0; " +
+            "while [ $n -lt 20 ] && kill -0 $m 2>/dev/null; do sleep 0.1; n=$((n+1)); done; " +
+            "kill -9 $m 2>/dev/null; fi; " +
+            "rm -f " + EPS_PID + " " + EPS_IDLE_PID + " " + EPS_RESET_PID + "; ";
+
+    /** 拉起 EPS 守护（它在启动时读配置）。 */
+    static final String EPS_START_CMD =
+            "nohup sh " + EPS_SCRIPT + " >/dev/null 2>&1 & sleep 0.8; " +
+            "if [ -f " + EPS_PID + " ] && kill -0 $(cat " + EPS_PID + ") 2>/dev/null; " +
+            "then echo EPS_RUNNING; else echo EPS_START_FAIL; fi";
+
+    /** 训练开始：备份配置 → idle=0 → 重启守护。没装 EPS / 守护没跑就什么都不做。 */
+    static final String EPS_IDLE_OFF_CMD =
+            "if [ ! -f " + EPS_SCRIPT + " ] || [ ! -f " + EPS_CFG + " ] || " +
+            "! grep -q '^idle=' " + EPS_CFG + "; then echo EPS_ABSENT; exit 0; fi; " +
+            "m=$(cat " + EPS_PID + " 2>/dev/null); " +
+            "if [ -z \"$m\" ] || ! kill -0 $m 2>/dev/null; then echo EPS_NOT_RUNNING; exit 0; fi; " +
+            "if [ -f " + EPS_CFG_BAK + " ] && grep -q '^idle=0' " + EPS_CFG + "; " +
+            "then echo EPS_ALREADY_OFF; exit 0; fi; " +
+            "[ -f " + EPS_CFG_BAK + " ] || cp " + EPS_CFG + " " + EPS_CFG_BAK + "; " +
+            "sed -i 's/^idle=.*/idle=0/' " + EPS_CFG + "; " +
+            EPS_STOP_CMD + EPS_START_CMD;
+
+    /** 训练结束：还回原配置 → 重启守护；守护没在跑就只还原配置，不拉它起来。 */
+    static final String EPS_IDLE_ON_CMD =
+            // 还有别的进程停在训练页时绝不能还（训练中 Keep 会另起进程，
+            // 那个新进程启动自检如果不看这一眼，就会把 idle 又打开、后半程照样被掐）。
+            // 注意 Android 13 的字段是 topResumedActivity，老系统才是 mResumedActivity；
+            // 再加窗口焦点兜底（训练页盖着 Keep 自己的弹层时，焦点不在 Activity 名上）。
+            "if dumpsys activity activities 2>/dev/null " +
+            "| grep -E 'topResumedActivity|mResumedActivity' | grep -q TrainingEngineActivity " +
+            "|| dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | grep -q TrainingEngineActivity; " +
+            "then echo EPS_IN_TRAINING; exit 0; fi; " +
+            "if [ ! -f " + EPS_CFG_BAK + " ]; then echo EPS_NO_BAK; exit 0; fi; " +
+            "if [ -f " + EPS_SCRIPT + " ] && [ -f " + EPS_CFG + " ]; then " +
+            "cp " + EPS_CFG_BAK + " " + EPS_CFG + "; fi; " +
+            "rm -f " + EPS_CFG_BAK + "; " +
+            "m=$(cat " + EPS_PID + " 2>/dev/null); " +
+            "if [ -n \"$m\" ] && kill -0 $m 2>/dev/null; then " +
+            EPS_STOP_CMD + "if [ -f " + EPS_SCRIPT + " ]; then " + EPS_START_CMD + " ; " +
+            "else echo EPS_SCRIPT_MISSING; fi; else echo EPS_RESTORED_CFG_ONLY; fi";
+
+    static boolean sEpsIdleOff = false;
+    static Runnable sEpsOffTask = null;
+
+    /** 训练页 onResume 后延迟半秒再动 EPS，避免和进训练那一下的过场动画抢资源。 */
+    void scheduleEpsIdleOff() {
+        cancelEpsIdleOff();
+        sEpsOffTask = new Runnable() {
+            public void run() {
+                sEpsOffTask = null;
+                Activity a = sCur;
+                if (a == null || !TRAINING.equals(a.getClass().getName())) return;
+                if (sEpsIdleOff) return;
+                sEpsIdleOff = true;
+                log("eps: idle off (training)");
+                rootCmd(EPS_IDLE_OFF_CMD, "eps-idle-off");
+            }
+        };
+        sMain.postDelayed(sEpsOffTask, 500);
+    }
+
+    void cancelEpsIdleOff() {
+        if (sEpsOffTask != null) {
+            sMain.removeCallbacks(sEpsOffTask);
+            sEpsOffTask = null;
+        }
+    }
+
+    /** 离开训练页 / 练完：把 idle 还回去。 */
+    void restoreEpsIdle(String why) {
+        cancelEpsIdleOff();
+        if (!sEpsIdleOff) return;
+        sEpsIdleOff = false;
+        log("eps: idle restore <- " + why);
+        rootCmd(EPS_IDLE_ON_CMD, "eps-idle-on");
+        // 离开训练的那一下，训练页可能还是系统眼里的「当前前台」，
+        // 第一次还回去会被 EPS_IN_TRAINING 挡下。2.5 秒后再补一次：
+        // 真还完了就没有备份了（EPS_NO_BAK，无副作用）；又进了训练也会被挡下。
+        sMain.postDelayed(new Runnable() {
+            public void run() {
+                if (sCur != null && TRAINING.equals(sCur.getClass().getName())) return;
+                rootCmd(EPS_IDLE_ON_CMD, "eps-idle-on-late");
+            }
+        }, 2500);
+    }
+
+    /** 模块加载时自检：上次没还回去（进程被杀/关机）就补还一次。 */
+    void recoverEpsIdle() {
+        sEpsIdleOff = false;
+        rootCmd(EPS_IDLE_ON_CMD, "eps-recover");
     }
 
     Context ctxOrNull() {
@@ -4373,6 +4684,27 @@ public class MainHook implements IXposedHookLoadPackage {
                         log("BLOCK ad activity -> " + cn);
                         p.setResult(null);
                         return;
+                    }
+
+                    // —— 快车道：在「点击那一刻」就把时间记下来 ——
+                    // 只有「我的课程-练过」和「已下载课程」里的点击算数；
+                    // 想练页第一次点进去要保持原来的完整慢流程（下载/加想练都得等）。
+                    Activity self = (p.thisObject instanceof Activity) ? (Activity) p.thisObject : null;
+                    if (self != null && KEEP.equals(it.getComponent().getPackageName())
+                            && DETAIL.equals(cn)) {
+                        String scn = self.getClass().getName();
+                        boolean done = COURSE.equals(scn) && doneTabSelected(self);
+                        boolean dlPage = DOWNLOADS.equals(scn);
+                        if (done || dlPage) {
+                            long tn = SystemClock.uptimeMillis();
+                            // 同一次点击 Keep 会连开好几个 startActivity 重载，
+                            // 只认第一次的时间，别让日志和计时被后面几次覆盖。
+                            if (!sFastLane || tn - sFastClickT > 300) {
+                                sFastLane = true;
+                                sFastClickT = tn;
+                                log("fast lane armed <- " + (done ? "练过" : "下载页") + " click");
+                            }
+                        }
                     }
                     // 训练收尾期：日程页/分享页不许起来，直接改道去我的课程
                     if (sWrapUp && KEEP.equals(it.getComponent().getPackageName())
