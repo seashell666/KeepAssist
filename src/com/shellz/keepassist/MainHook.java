@@ -154,6 +154,16 @@ public class MainHook implements IXposedHookLoadPackage {
     /** 已经发过息屏指令，防止 7 秒到点后重复注入 */
     static boolean sSleeping = false;
 
+    /** 当前这次训练页实例。只用来区分"同一次训练"和"新开了一次训练" */
+    static java.lang.ref.WeakReference<Activity> sTrainingActRef = null;
+    /**
+     * 本次训练里，用户在半黑/自动息屏状态下主动点过屏幕。
+     * 一旦点过，整场训练不再自动息屏；下次进入新的训练页才重置。
+     */
+    static boolean sTrainingSleepCancelled = false;
+    /** 训练页生命周期 hook 只装一次（按真实类名去重） */
+    static final java.util.HashSet<String> sTrainingLifeHooked = new java.util.HashSet<String>();
+
     // ---- 快车道：详情页不露脸（只让它在后台把 GO 按钮和数据准备好）
     static java.lang.ref.WeakReference<Activity> sHiddenDetailRef = null;
     static boolean sDetailHidden = false;
@@ -230,6 +240,8 @@ public class MainHook implements IXposedHookLoadPackage {
     static boolean sCheckedLoaded = false;
     /** 派发后二次确认：每门课最多补一次，避免来回重下 */
     static final java.util.HashMap<String, Integer> sVerifyTries = new java.util.HashMap<String, Integer>();
+    /** 视频缓存轮询已经挂上的课程，避免同一门课重复挂任务 */
+    static final java.util.HashSet<String> sCacheVerifyArmed = new java.util.HashSet<String>();
     /** 点「全部下载」时课程目录的体积，用于派发后确认真的在下载 */
     static long sDlSizeBefore = 0;
     /** 这次机器人干活时，右上角面板显示的是不是「已下载」 */
@@ -427,6 +439,8 @@ public class MainHook implements IXposedHookLoadPackage {
         hookBack();
         hookNewIntent();
         hookDialog();
+        hookWantPrompt();
+        hookWantText();
         hookVolume();
         hookPopup();
         hookStartActivity();
@@ -651,6 +665,9 @@ public class MainHook implements IXposedHookLoadPackage {
                         sInTraining = false;
                         sTrainingEnd = SystemClock.uptimeMillis();
                         sTrainingEndCid = sTrainingCourseId;
+                        // 训练页已经离开：下一场训练重新允许自动息屏
+                        sTrainingActRef = null;
+                        sTrainingSleepCancelled = false;
                         log("training ended -> next=" + cn);
                         markTrainedCourseForDownload();
                         // 训练中我们可能已经把屏幕睡掉了，练完必须点亮，否则用户看不到总结页。
@@ -1887,10 +1904,16 @@ public class MainHook implements IXposedHookLoadPackage {
                 int act = e.getActionMasked();
                 String cn = cur.getClass().getName();
                 if (act == MotionEvent.ACTION_DOWN && sSleeping) {
-                    // 假息屏中用户碰屏幕：立刻恢复亮度，重新计 7 秒再暗
+                    // 假息屏中用户碰屏幕：立刻恢复亮度。
+                    // 训练页的特殊规则：这一次触碰等于"我不想再自动息屏了"，
+                    // 整场训练不再重新计时；下次进入新的训练页才恢复自动息屏。
                     sSleeping = false;
                     wakeWindow(cur);
-                    if (TRAINING.equals(cn) && trainingIdleMs() > 0) {
+                    if (TRAINING.equals(cn)) {
+                        sTrainingSleepCancelled = true;
+                        cancelIdle("user woke from auto-dim");
+                        log("training: auto-sleep cancelled for this session (user touched dimmed screen)");
+                    } else if (trainingIdleMs() > 0) {
                         armIdle(trainingIdleMs(), true);
                     }
                 }
@@ -1928,7 +1951,9 @@ public class MainHook implements IXposedHookLoadPackage {
             if (src == null || (!src.contains("my_practiced_courses")
                     && !src.contains("page_course_download"))) return;
             String cid = intentCid(a, "detail");
-            if (cid != null && sAutoDlCid != null && cid.equals(sAutoDlCid)) return;
+            // 只有队列泵真的正在开这一页时才跳过；sAutoDlCid 可能是上一次遗留的值，
+            // 不加 sPumping 会把用户正常点的课误判成自动下载页。
+            if (cid != null && sPumping && sAutoDlCid != null && cid.equals(sAutoDlCid)) return;
             long now = SystemClock.uptimeMillis();
             if (cid != null && cid.equals(sTrainingEndCid) && now - sTrainingEnd < 60000) return;
             if (sPrevActName != null && sPrevActName.contains("Search")) return;
@@ -1983,6 +2008,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     void onDetail(final Activity a) {
         initIds(a);
+        hookWantSnackbar(a.getClassLoader());
         // 课程 id 每次都从 Intent 重读：训练中途退回的是同一个详情页实例，
         // onCreate 不会再跑，只靠那一次会让"第二次点 GO"丢失 id、练完不进下载队列。
         String cid = intentCid(a, "detail");
@@ -2054,26 +2080,29 @@ public class MainHook implements IXposedHookLoadPackage {
 
         // 刚练完回到详情页（点红色方块结束、或从总结页返回）绝不能再自动开练，
         // 否则就成"练完→回详情页→2 秒→又被推进训练"的死循环。
-        // 但"练完"不能无限扩大：只有**同一门课**才在 60 秒内禁止；
-        // 换一门课练（练完马上找下一门）8 秒后照常自动开练，不用干等一分钟。
+        // 但保护只针对**同一门课**：练完引体后马上点俯卧撑，是一门全新的课，
+        // 不能再被上一门课的 8 秒/60 秒尾巴拦住（实测用户就是这样卡在详情页的）。
         long sinceEnd = sTrainingEnd == 0 ? Long.MAX_VALUE
                 : SystemClock.uptimeMillis() - sTrainingEnd;
         boolean sameAsJustTrained = sTrainingEndCid != null
                 && sTrainingEndCid.equals(sDetailCourseId);
-        long endGuard = sameAsJustTrained ? 60000L : 8000L;
-        if (sinceEnd < endGuard) {
+        if (sameAsJustTrained && sinceEnd < 60000L) {
             sUserTookOver = true;
             sFastLane = false;
-            restoreHiddenDetail("just trained");
-            log("detail: just trained " + (sinceEnd / 1000) + "s ago"
-                    + (sameAsJustTrained ? " (same course)" : " (other course)")
-                    + " -> auto-GO off");
+            restoreHiddenDetail("just trained same course");
+            log("detail: same course just trained " + (sinceEnd / 1000) + "s ago -> auto-GO off");
             maybeAutoDownload(a);
             return;
         }
+        if (sTrainingEndCid != null && !sameAsJustTrained) {
+            log("detail: different course after training (" + (sinceEnd / 1000)
+                    + "s) -> keep fast lane");
+        }
 
-        // 为了下载而自己打开的详情页：绝不自动开练，下完就走
-        if (sAutoDlCid != null && sAutoDlCid.equals(sDetailCourseId)) {
+        // 为了下载而自己打开的详情页：绝不自动开练，下完就走。
+        // 必须同时满足「队列泵正在跑 + 这个 cid 确实是泵打开的」，
+        // 否则 sAutoDlCid 陈旧值会把用户正常点的课也当成自动下载页。
+        if (sPumping && sAutoDlCid != null && sAutoDlCid.equals(sDetailCourseId)) {
             sUserTookOver = true;
             sFastLane = false;
             restoreHiddenDetail("auto-download page");
@@ -2206,6 +2235,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 必须变成「已想练」才算成功，否则最多再点一次（防止"点了但没点上"）。
      */
     static String sWantDoneCid = null;
+    static volatile boolean sAutoWantClicking = false;
 
     /**
      * 一次性探测 Keep 自己的下载入口。
@@ -2340,7 +2370,11 @@ public class MainHook implements IXposedHookLoadPackage {
                     sWantBusy = false;
                     return;
                 }
+                sAutoWantClicking = true;
                 boolean ok = clickDeep(btn);
+                sMain.postDelayed(new Runnable() {
+                    public void run() { sAutoWantClicking = false; }
+                }, 1800);
                 log("auto-want: try#" + step + " click '" + label + "' ok=" + ok
                         + " clicks=" + (clicks + 1));
                 sMain.postDelayed(new Runnable() {
@@ -2447,6 +2481,62 @@ public class MainHook implements IXposedHookLoadPackage {
         return v;
     }
 
+    /**
+     * 训练页按电源键真灭屏时，Keep 会在 onPause/onStop 里把训练引擎（动作倒计时、
+     * 组间休息、课程进度）一起暂停；我们只拦 MediaPlayer 只能保住音乐，保不住动作。
+     *
+     * 反编译里 classes2/3 只有 TrainingEngineActivity 的引用、没有类定义，
+     * 所以不能按固定类名 hook，只能在页面第一次 resume 时按它的真实类反射挂。
+     * 只在「训练中 + 屏幕真的灭了」时拦；亮屏时返回/Home/切后台仍走 Keep 原逻辑。
+     */
+    void hookTrainingLifecycle(final Activity a) {
+        if (a == null) return;
+        try {
+            // 真正暂停训练引擎的是 TrainingScene 里的 TrainingSession。
+            // Activity/Fragment 的 onPause 必须照常走完，否则系统会判 pause timeout
+            // 把训练页强行移除（实测）；只拦 TrainingSession.y() 这个暂停入口，
+            // 让倒计时/组间休息在息屏期间继续跑。
+            Object fm = XposedHelpers.callMethod(a, "getSupportFragmentManager");
+            java.util.List<?> frags = (java.util.List<?>) XposedHelpers.callMethod(fm, "getFragments");
+            if (frags == null) return;
+            for (int i = 0; i < frags.size(); i++) {
+                Object f = frags.get(i);
+                if (f == null) continue;
+                final String cls = f.getClass().getName();
+                if (!cls.contains("TrainingScene")) continue;
+                String key = "scene:" + cls;
+                if (!sTrainingLifeHooked.add(key)) continue;
+                Object ts = null;
+                Class<?> fc = f.getClass();
+                while (fc != null && fc != Object.class && ts == null) {
+                    try {
+                        java.lang.reflect.Field tf = fc.getDeclaredField("trainingSession");
+                        tf.setAccessible(true);
+                        ts = tf.get(f);
+                    } catch (NoSuchFieldException ignored) {
+                    }
+                    fc = fc.getSuperclass();
+                }
+                if (ts == null) {
+                    log("training scene: trainingSession not found");
+                    continue;
+                }
+                String ykey = "y:" + ts.getClass().getName();
+                if (!sTrainingLifeHooked.add(ykey)) continue;
+                XposedBridge.hookAllMethods(ts.getClass(), "y", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (!sInTraining || screenIsOn()) return;
+                        log("training session y() blocked (screen off keeps engine running)");
+                        p.setResult(null);
+                    }
+                });
+                log("training scene hook: y <- " + cls);
+            }
+        } catch (Throwable t) {
+            log("training scene hook fail " + t);
+        }
+    }
+
     void onTraining(final Activity a) {
         initIds(a);
         boolean wasSleeping = sSleeping;
@@ -2476,6 +2566,15 @@ public class MainHook implements IXposedHookLoadPackage {
         // 不会触发，课就再也不会进队列（实测就是这样丢掉下载的）。
         markTrainingQueued();
         installTouchSpy(a);
+        hookTrainingLifecycle(a);
+        // 同一次训练里的 onResume（比如按电源键灭屏再亮屏）不能重置"不再自动息屏"；
+        // 只有换了一个训练页实例，才算新的一场训练。
+        Activity prevTrainAct = sTrainingActRef == null ? null : sTrainingActRef.get();
+        if (prevTrainAct != a) {
+            sTrainingActRef = new java.lang.ref.WeakReference<Activity>(a);
+            sTrainingSleepCancelled = false;
+            log("training: new session (auto-sleep re-enabled)");
+        }
         // 快车道标记到这里就作废（已经进训练了）
         sFastLane = false;
         sArmFast = false;
@@ -2487,6 +2586,11 @@ public class MainHook implements IXposedHookLoadPackage {
         if (Cfg.volLock && Cfg.volTarget >= 0 && mediaVol() != Cfg.volTarget) {
             log("training: apply vol target " + Cfg.volTarget);
             applyMediaVol(Cfg.volTarget);
+        }
+        if (sTrainingSleepCancelled) {
+            log("training: auto-sleep stays cancelled for this session");
+            cancelIdle("auto-sleep cancelled");
+            return;
         }
         long ms = trainingIdleMs();
         if (ms <= 0) {
@@ -3647,6 +3751,172 @@ public class MainHook implements IXposedHookLoadPackage {
 
     // ------------------------------------------------------------- 弹窗处理
 
+    /**
+     * 搜索/想练页点课程后，模块会替用户点「想练」。Keep 自己会弹一个
+     * 「已加入想练」的 Toast/Snackbar；用户明确说不要这个提示。
+     * 只拦这一句，不影响真正加想练，也不误伤别的提示。
+     */
+    void hookWantPrompt() {
+        try {
+            XposedHelpers.findAndHookMethod(android.widget.Toast.class, "show", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        String text = toastText((android.widget.Toast) p.thisObject);
+                        if (isAddedWantText(text)) {
+                            log("toast suppressed: " + text);
+                            p.setResult(null);
+                        }
+                    } catch (Throwable t) { log("toast inspect fail " + t); }
+                }
+            });
+        } catch (Throwable t) { log("toast hook fail " + t); }
+        hookWantSnackbar(sCtx == null ? null : sCtx.getClassLoader());
+    }
+
+    static boolean sWantTextHooked = false;
+
+    /**
+     * 最后一道保险：不管 Keep 用什么自定义底栏，只要某个 TextView 出现
+     * “已添加至想练”这句，就把它所在的那一条底栏藏掉。只认这一句，
+     * 不碰别的提示，也不影响自动加想练本身。
+     */
+    void hookWantText() {
+        if (sWantTextHooked) return;
+        sWantTextHooked = true;
+        try {
+            XposedBridge.hookAllMethods(android.widget.TextView.class, "setText",
+                    new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        if (p.args == null || p.args.length < 1 || p.args[0] == null) return;
+                        final String text = String.valueOf(p.args[0]);
+                        if (!isAddedWantText(text)) return;
+                        // 只在模块自己点「想练」时吞提示，用户手动点仍保留官方反馈。
+                        if (!sAutoWantClicking) return;
+                        final View tv = (View) p.thisObject;
+                        // setText 时这个 TextView 还没挂到窗口上（parent=null，0x0）。
+                        // attach 那一刻立刻藏整条底栏，别等它画出来再闪一下。
+                        final boolean[] hiddenOnce = {false};
+                        final Runnable hideBar = new Runnable() {
+                            public void run() {
+                                if (hiddenOnce[0]) return;
+                                try {
+                                    if (!(tv.getParent() instanceof View)) return;
+                                    View hide = null;
+                                    View cur = tv;
+                                    for (int i = 0; i < 7 && cur != null; i++) {
+                                        String cn = cur.getClass().getName().toLowerCase();
+                                        if (cn.contains("snackbar") || cn.contains("toast")
+                                                || cn.contains("bar") || cn.contains("favoritesuccessview")) {
+                                            hide = cur;
+                                            break;
+                                        }
+                                        if (cur.getParent() instanceof View) {
+                                            cur = (View) cur.getParent();
+                                        } else break;
+                                    }
+                                    if (hide == null) {
+                                        hide = tv.getParent() instanceof View
+                                                ? (View) tv.getParent() : tv;
+                                    }
+                                    hide.setVisibility(View.GONE);
+                                    hiddenOnce[0] = true;
+                                    log("want bar hidden: " + hide.getClass().getSimpleName());
+                                } catch (Throwable t) { log("want text hide fail " + t); }
+                            }
+                        };
+                        tv.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                            public void onViewAttachedToWindow(View v) { hideBar.run(); }
+                            public void onViewDetachedFromWindow(View v) {}
+                        });
+                        tv.post(hideBar);
+                        tv.postDelayed(hideBar, 250);
+                    } catch (Throwable t) { log("want text hook fail " + t); }
+                }
+            });
+        } catch (Throwable t) { log("want text install fail " + t); }
+    }
+
+    static boolean sSnackbarHooked = false;
+    static final java.util.HashSet<String> sSnackbarHookClasses = new java.util.HashSet<String>();
+
+    void hookWantSnackbar(ClassLoader cl) {
+        if (sSnackbarHooked) return;
+        // Keep 的「已添加至想练」不是系统 Toast，也不一定是 Material Snackbar；
+        // 实测这台机器上弹的是自定义底栏（TSnackbar 这一类）。
+        // 几个可能的类都挂上，命中哪句提示就吞哪句。
+        String[] names = {
+                "com.androidadvance.topsnackbar.TSnackbar",
+                "com.google.android.material.snackbar.Snackbar",
+                "com.gotokeep.keep.widget.Snackbar",
+                "com.gotokeep.keep.widget.KeepSnackbar"
+        };
+        for (int i = 0; i < names.length; i++) {
+            final String cn = names[i];
+            if (sSnackbarHookClasses.contains(cn)) continue;
+            try {
+                Class<?> sn = XposedHelpers.findClassIfExists(cn, cl);
+                if (sn == null) continue;
+                sSnackbarHookClasses.add(cn);
+                XposedBridge.hookAllMethods(sn, "show", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        try {
+                            String text = viewTextOf(p.thisObject);
+                            if (sAutoWantClicking && isAddedWantText(text)) {
+                                log("want snackbar suppressed");
+                                p.setResult(null);
+                            }
+                        } catch (Throwable t) { }
+                    }
+                });
+                sSnackbarHooked = true;
+            } catch (Throwable t) { log("snackbar hook fail " + cn + " " + t); }
+        }
+    }
+
+    static String viewTextOf(Object self) {
+        try {
+            Object v = XposedHelpers.callMethod(self, "getView");
+            if (v instanceof View) return textOf((View) v);
+        } catch (Throwable ignored) {}
+        // 自定义底栏不一定有 getView()，反射找任意一个 View 字段
+        Class<?> c = self.getClass();
+        while (c != null && c != Object.class) {
+            java.lang.reflect.Field[] fs = c.getDeclaredFields();
+            for (int i = 0; i < fs.length; i++) {
+                try {
+                    fs[i].setAccessible(true);
+                    Object v = fs[i].get(self);
+                    if (v instanceof View) {
+                        String s = textOf((View) v);
+                        if (s != null && s.length() > 0) return s;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            c = c.getSuperclass();
+        }
+        return "";
+    }
+
+    static boolean isAddedWantText(String s) {
+        if (s == null) return false;
+        return s.contains("已加入想练")
+                || (s.contains("已添加") && s.contains("想练"))
+                || (s.contains("加入成功") && s.contains("想练"));
+    }
+
+    static String toastText(android.widget.Toast t) {
+        try {
+            View v = t.getView();
+            if (v != null) return textOf(v);
+        } catch (Throwable ignored) {}
+        try {
+            Object v = XposedHelpers.getObjectField(t, "mNextView");
+            if (v instanceof View) return textOf((View) v);
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
     void hookDialog() {
         try {
             XposedHelpers.findAndHookMethod(Dialog.class, "show", new XC_MethodHook() {
@@ -4053,6 +4323,10 @@ public class MainHook implements IXposedHookLoadPackage {
         for (String s : sNeedDownload) {
             Integer n = sPumpTries.get(s);
             if (n != null && n >= PUMP_MAX_TRIES) continue;
+            // 刚派发出去的课正在后台写视频，别马上又开一次详情页（会来回跳）
+            synchronized (sCacheVerifyArmed) {
+                if (sCacheVerifyArmed.contains(s)) continue;
+            }
             // 本地已经完整下过：不必打开详情页走一遍面板（那会肉眼可见地跳一次页）
             if (courseDownloadedOnDisk(s)) { already.add(s); continue; }
             cid = s;
@@ -4229,24 +4503,147 @@ public class MainHook implements IXposedHookLoadPackage {
         }, "KeepAssist-db-cids").start();
     }
 
+    /**
+     * Keep 真正用于离线训练的动作视频，不是 ExoPlayer 的 MultiVideos 缓存，
+     * 而是 files/Movies 下面那一层扁平的 mp4（例：
+     * _media_composer_commonTranscode_..._57e34a7d..._1440p_mute_xxx.mp4）。
+     * Exo 缓存只覆盖详情页预览，拿它判断整门课会导致“明明能离线播，
+     * 模块却以为没下完”，反复点下载面板。
+     */
+    static final long DL_ACTION_FILE_MIN_BYTES = 20 * 1024;
+    static final long DL_MOVIES_MIN_BYTES = 512 * 1024;
+
     boolean courseDownloadedOnDisk(String cid) {
         if (cid == null) return false;
-        loadDbCidsAsync();
-        String k = cidKey(cid);
-        if (k != null && sDbCids.contains(k)) {
-            // 以 Keep 自己的下载库为准。注意不要再去校验 course_<cid> 目录：
-            // Keep 的视频主要落在 Movies/MultiVideos，course_ 目录只是索引缓存，
-            // 拿它判断"文件还在不在"会误判成没下载，反而每次重复下一遍。
-            log("dl: already in download.db -> " + cid);
+        boolean db = dbHasCid(cid);
+        if (courseResourceFilesComplete(cid)) {
+            log("dl: complete action files" + (db ? " + db" : " (db absent)") + " -> " + cid);
             return true;
         }
-        // 只认 download.db，不再看本地文件大小。
-        // 训练时边播边存，7 秒就能留下几 MB 的视频缓存；以前 512KB 以上就当成
-        // "已经下好了"，于是练过的课永远不进下载、下载课程页里也永远没有它 ——
-        // 这就是"点 GO 两三秒退出，下载只做一半"的根子。
-        long n = courseSize(cid);
-        if (n > 0) log("dl: partial cache " + n + " bytes (not counted as downloaded) " + cid);
+        if (db) {
+            log("dl: download.db says downloaded but action files incomplete -> " + cid);
+        } else {
+            long n = courseSize(cid);
+            if (n > 0) log("dl: course metadata only " + n + " bytes -> " + cid);
+        }
         return false;
+    }
+
+    /**
+     * 用课程元数据里的动作视频 URL 生成唯一片段，再逐个核对 Movies 里
+     * 是否真有对应文件且不是 0 字节。这样能挡住“download.db 写了 1、
+     * 但第 3 个动作视频没落盘”的假完成。
+     */
+    boolean courseResourceFilesComplete(String cid) {
+        java.io.File meta = new java.io.File(
+                "/data/data/com.gotokeep.keep/files/keep/course_" + cid);
+        if (!meta.exists() || meta.length() < 1024) return false;
+        String text = readSmallText(meta);
+        if (text == null || text.length() < 1024) return false;
+        java.util.HashSet<String> tokens = new java.util.HashSet<String>();
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "\\\"video\\\"\\s*:\\s*\\\"([^\\\"]+)\\\"").matcher(text);
+            while (m.find()) {
+                String u = m.group(1).replace("\\/", "/");
+                String token = videoToken(u);
+                if (token != null && token.length() >= 6) tokens.add(token);
+            }
+        } catch (Throwable t) { log("dl: parse course video fail " + t); }
+        if (tokens.isEmpty()) {
+            // 元数据解析不出来时，只接受“download.db 有记录 + Movies 有实质文件”
+            return dbHasCid(cid) && flatMoviesBytes() >= DL_MOVIES_MIN_BYTES;
+        }
+        java.io.File dir = new java.io.File(
+                "/storage/emulated/0/Android/data/com.gotokeep.keep/files/Movies");
+        java.io.File[] files = dir.listFiles();
+        if (files == null || files.length == 0) {
+            log("dl: Movies missing for " + cid);
+            return false;
+        }
+        for (String token : tokens) {
+            boolean found = false;
+            String decoded = token;
+            try { decoded = java.net.URLDecoder.decode(token, "UTF-8"); } catch (Throwable ignored) {}
+            for (java.io.File f : files) {
+                if (f == null || !f.isFile() || f.length() < DL_ACTION_FILE_MIN_BYTES) continue;
+                String n = f.getName();
+                if (n.contains(token) || n.contains(decoded)
+                        || n.contains(token.replace("=", ""))) { found = true; break; }
+            }
+            if (!found) {
+                log("dl: missing action file " + token + " -> " + cid);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String videoToken(String url) {
+        if (url == null) return null;
+        String u = jsonUnescape(url);
+        int q = u.indexOf('?');
+        if (q >= 0) u = u.substring(0, q);
+        int slash = u.lastIndexOf('/');
+        String name = slash >= 0 ? u.substring(slash + 1) : u;
+        int mc = name.indexOf("exerciseVideoTranscode_");
+        if (mc >= 0) {
+            String rest = name.substring(mc + "exerciseVideoTranscode_".length());
+            int us = rest.indexOf('_');
+            return us > 0 ? rest.substring(0, us) : null;
+        }
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) name = name.substring(0, dot);
+        return name;
+    }
+
+    /** JSON 里的 \\u003d 之类还原成普通字符，否则和本地文件名对不上 */
+    static String jsonUnescape(String s) {
+        if (s == null || s.indexOf("\\u") < 0) return s;
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "\\\\u([0-9a-fA-F]{4})").matcher(s);
+            StringBuffer sb = new StringBuffer();
+            while (m.find()) {
+                char ch = (char) Integer.parseInt(m.group(1), 16);
+                m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(
+                        String.valueOf(ch)));
+            }
+            m.appendTail(sb);
+            return sb.toString();
+        } catch (Throwable ignored) { return s; }
+    }
+
+    String readSmallText(java.io.File f) {
+        java.io.FileInputStream in = null;
+        try {
+            in = new java.io.FileInputStream(f);
+            byte[] buf = new byte[(int) Math.min(f.length(), 256 * 1024)];
+            int n = 0;
+            while (n < buf.length) {
+                int r = in.read(buf, n, buf.length - n);
+                if (r <= 0) break;
+                n += r;
+            }
+            return new String(buf, 0, n, "UTF-8");
+        } catch (Throwable t) {
+            log("dl: read course meta fail " + t);
+            return null;
+        } finally {
+            if (in != null) try { in.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    long flatMoviesBytes() {
+        java.io.File dir = new java.io.File(
+                "/storage/emulated/0/Android/data/com.gotokeep.keep/files/Movies");
+        java.io.File[] files = dir.listFiles();
+        if (files == null) return 0;
+        long total = 0;
+        for (java.io.File f : files) {
+            if (f != null && f.isFile()) total += f.length();
+        }
+        return total;
     }
 
     /** 详情页 resume 时调用：练过但没下载的课程，自动走一遍「… → 下载 → 全部下载」 */
@@ -4320,7 +4717,8 @@ public class MainHook implements IXposedHookLoadPackage {
         sDlBusy = false;
         sDlRunningCid = null;
         log("dl: robot done (" + why + ")");
-        boolean ok = "already".equals(why) || "dispatched".equals(why)
+        String c = ranCid != null ? ranCid : sDetailCourseId;
+        boolean claimed = "already".equals(why) || "dispatched".equals(why)
                 // 用户提前点了 GO（我们不再等下载跑完），只要任务已经派出去，
                 // 训练不影响 Keep 下载器继续干活 —— 这种情况算成功。
                 || ("training-started".equals(why) && sDlDispatched)
@@ -4328,9 +4726,17 @@ public class MainHook implements IXposedHookLoadPackage {
                 // 只是 db 记录补不上（Keep 自己认为不需要写）。别每次进详情页都重试。
                 || (sSawDownloaded && ("no-sheet".equals(why) || "no-btn".equals(why)
                     || "no-items".equals(why) || "no-dispatch".equals(why)));
+        boolean ok = claimed;
+        // 关键：不管 download.db 和面板怎么说，必须看到 ExoPlayer 缓存索引里
+        // 有这门课的完整视频，才算真的能离线练。否则留在队列里继续补，
+        // 不做“假成功”出队，也不把 2 秒自动开练永久锁死。
+        if (ok && c != null && !courseDownloadedOnDisk(c)) {
+            log("dl: claimed=" + why + " but action files still incomplete -> keep queued " + c);
+            ok = false;
+            scheduleCacheVerify(c, 0);
+        }
         // 只有确认成功（真的开始了 / 本来就在）才出队并记入「已确认」
         if (ok) {
-            String c = ranCid != null ? ranCid : sDetailCourseId;
             dequeueCid(c);
             markChecked(c);
             // 让 courseDownloadedOnDisk 立刻看到新记录，别等 60 秒缓存过期
@@ -4344,8 +4750,9 @@ public class MainHook implements IXposedHookLoadPackage {
         // 是我们自己打开详情页去下载的场景（练完立刻下 / 队列泵）→ 关页退回列表
         final String autoCid = sAutoDlCid;
         if (autoCid != null) {
-            if (!ok) bumpPumpTry(autoCid);
-            final String reason = ok ? "done" : "fail";
+            if (!ok && !sSawDownloaded && !"dispatched".equals(why)
+                    && !"training-started".equals(why)) bumpPumpTry(autoCid);
+            final String reason = ok ? "done" : "pending-cache";
             sMain.postDelayed(new Runnable() {
                 public void run() { closeAutoDetail(reason); }
             }, 1500);
@@ -4376,18 +4783,15 @@ public class MainHook implements IXposedHookLoadPackage {
         sMain.postDelayed(new Runnable() {
             public void run() {
                 if (!isOnline()) { log("dl: verify skipped (offline) " + cid); return; }
-                // download.db 里的 download_data 才是权威信号。
-                // v2.3 之前拿 course_<cid> 目录体积当判断依据，而那个目录只是索引缓存
-                // （视频实际落在 Movies/MultiVideos），体积一直不变 → 每次都误判"没下成"
-                // → 重新入队 → 白白再下一遍。
-                boolean inDb = dbHasCid(cid);
+                // 不看 download.db 的 status=1，也不看 course_ 索引目录大小，
+                // 只认课程元数据里的动作视频是否逐个落在 Movies 里。
+                boolean complete = courseDownloadedOnDisk(cid);
                 long now = courseSize(cid);
-                boolean grew = inDb || (before > 0 && now > before + 65536);
                 Integer n = sVerifyTries.get(cid);
                 int tries = n == null ? 0 : n;
                 log("dl: verify " + cid + " before=" + before + " now=" + now
-                        + " grew=" + grew + " try=" + tries);
-                if (grew) return;
+                        + " complete=" + complete + " try=" + tries);
+                if (complete) return;
                 // 前后都是 0：要么这门课本来就没有独立目录（路径判断失效），
                 // 要么还没开始写盘。这种情况宁可不重排，别白白再下一遍。
                 if (before == 0 && now == 0) {
@@ -4403,6 +4807,41 @@ public class MainHook implements IXposedHookLoadPackage {
                 log("dl: verify failed -> requeued " + cid);
             }
         }, 90000);
+    }
+
+    /**
+     * 派发后不要立刻信「已下发」：Keep 的视频缓存是异步写的，
+     * 这里每 10~15 秒看一次 ExoPlayer 索引，真出现课程 key 才出队。
+     * 最多看 4 次；仍没有就保留在待下载队列，等下一次队列泵再补。
+     */
+    void scheduleCacheVerify(final String cid, final int attempt) {
+        if (cid == null) return;
+        if (attempt == 0) {
+            synchronized (sCacheVerifyArmed) {
+                if (!sCacheVerifyArmed.add(cid)) return;
+            }
+        }
+        long delay = attempt == 0 ? 10000L : 15000L;
+        sMain.postDelayed(new Runnable() {
+            public void run() {
+                if (courseDownloadedOnDisk(cid)) {
+                    dequeueCid(cid);
+                    markChecked(cid);
+                    sDbLoaded = false;
+                    sDbLoadT = 0;
+                    synchronized (sCacheVerifyArmed) { sCacheVerifyArmed.remove(cid); }
+                    log("dl: cache verify OK -> " + cid);
+                    return;
+                }
+                if (attempt >= 3) {
+                    synchronized (sCacheVerifyArmed) { sCacheVerifyArmed.remove(cid); }
+                    log("dl: cache verify still incomplete " + cid + " -> keep queued");
+                    bumpPumpTry(cid);
+                    return;
+                }
+                scheduleCacheVerify(cid, attempt + 1);
+            }
+        }, delay);
     }
 
     /** 一门课在本地占多少字节（course_/plan_cache_ 两个目录） */
