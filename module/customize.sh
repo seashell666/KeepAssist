@@ -22,8 +22,10 @@ KUID=$(stat -c %u /data/data/com.gotokeep.keep 2>/dev/null)
 case "$KUID" in
   ''|0) ui_print "  ! 未找到已安装的 Keep，跳过（装好 Keep 后重刷本模块即可）" ;;
   *)
-    magisk --sqlite "INSERT OR REPLACE INTO policies (uid,policy,until,logging,notification) VALUES ($KUID,2,0,1,1)" >/dev/null 2>&1
-    ui_print "  已授予 Keep (uid $KUID) root 权限"
+    # notification=0：授权弹窗的「已授予超级用户权限」长条也关掉。
+    # 模块每次冷启动都要 su 读配置/补背光/EPS 自检，开着通知会连弹好几条。
+    magisk --sqlite "INSERT OR REPLACE INTO policies (uid,policy,until,logging,notification) VALUES ($KUID,2,0,1,0)" >/dev/null 2>&1
+    ui_print "  已授予 Keep (uid $KUID) root 权限（不弹授权提示）"
     ;;
 esac
 

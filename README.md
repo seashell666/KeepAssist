@@ -4,7 +4,7 @@
 
 它把「打开 Keep → 找到课 → 点开始」这一串操作压到最少：跳过开屏广告、启动直接到「我的课程 → 练过」、练过/已下载课程点课约 1 秒开练、训练中自动息屏且不被「自动超级省电」掐断、练完自动回到列表并把课补下载好。全部行为可在设置页配置。
 
-> **当前版本 v2.7.2**（`versionName=2.7.2`，`versionCode=20`，2026-12-02）
+> **当前版本 v2.7.3**（`versionName=2.7.3`，`versionCode=21`，2026-12-12）
 > 实测环境：小米 11 / Android 13 / MIUI / Keep 9.1.110 / Magisk 28.1 / Vector
 > 需要 **root** 与 Xposed 框架，作用域仅限 Keep。
 
@@ -32,7 +32,7 @@
 
 ## 安装
 
-从 [Releases](../../releases) 下载 `KeepAssist-Magisk-v2.7.2.zip`（推荐，自动装 APK 并配置 root 权限）或 `KeepAssist-v2.7.2.apk`：
+从 [Releases](../../releases) 下载 `KeepAssist-Magisk-v2.7.3.zip`（推荐，自动装 APK 并配置 root 权限）或 `KeepAssist-v2.7.3.apk`：
 
 1. 刷入 Magisk 包，或手动安装 APK
 2. Vector / LSPosed 管理器 → 模块 → 启用「Keep 助手」

@@ -449,10 +449,13 @@ public class MainHook implements IXposedHookLoadPackage {
         hookTrainingAudioKeepAlive();
         hookIntentLog();
         // 上次训练中进程被杀 / 关机，EPS 的 idle 可能还停在关的状态：开机自检补还一次。
+        // 但绝大多数冷启动都是干净的（Keep 被推送/步数拉起），无条件 recover 会每次
+        // 白调两条 su、白弹授权提示。改成先看私有目录里的「待恢复」标记：
+        // 只有训练真的没走完才补，正常启动零 su。
         sFastLane = false;
         sArmFast = false;
-        recoverEpsIdle();
-        recoverPanel();
+        if (hasPending("eps")) recoverEpsIdle(); else log("eps-recover skip (clean boot)");
+        if (hasPending("panel")) recoverPanel(); else log("panel-recover skip (clean boot)");
     }
 
     // ------------------------------------------------- 开屏即直达（核心加速）
@@ -2889,6 +2892,7 @@ public class MainHook implements IXposedHookLoadPackage {
     void darkenPanel() {
         if (sPanelDark) return;
         sPanelDark = true;
+        markPending("panel");   // 先落标记：就算随即被杀，下次启动也会补还背光
         rootCmd("B=" + PANEL_BRIGHTNESS + "; S=" + SYS_BRIGHT_BACKUP + "; P=" + PANEL_BACKUP + "; " +
                 "v=$(settings get system screen_brightness); if [ -z \"$v\" ] || [ \"$v\" -le 0 ]; then v=81; fi; echo \"$v\" > " + SYS_BRIGHT_BACKUP + "; " +
                 "if [ -w \"$B\" ]; then pv=$(cat /sys/class/backlight/panel0-backlight/actual_brightness); echo \"$pv\" > " + PANEL_BACKUP + "; fi; " +
@@ -2908,7 +2912,7 @@ public class MainHook implements IXposedHookLoadPackage {
         rootCmd("B=" + PANEL_BRIGHTNESS + "; S=" + SYS_BRIGHT_BACKUP + "; P=" + PANEL_BACKUP + "; " +
                 "if [ -f \"$S\" ]; then v=$(cat \"$S\" | tr -cd '0-9'); if [ -z \"$v\" ] || [ \"$v\" -le 0 ]; then v=81; fi; settings put system screen_brightness \"$v\"; rm -f \"$S\"; fi; " +
                 "if [ -w \"$B\" ] && [ -f \"$P\" ]; then v=$(cat \"$P\" | tr -cd '0-9'); if [ -z \"$v\" ] || [ \"$v\" -gt 255 ]; then v=58; fi; echo \"$v\" > \"$B\"; rm -f \"$P\"; fi; " +
-                "echo PANEL_RESTORE", "panel-restore");
+                "echo PANEL_RESTORE", "panel-restore", pendingFlag("panel"));
     }
 
     /** 模块加载时补还：上次训练中进程被杀，背光可能还停在 0 */
@@ -2916,7 +2920,7 @@ public class MainHook implements IXposedHookLoadPackage {
         rootCmd("B=" + PANEL_BRIGHTNESS + "; S=" + SYS_BRIGHT_BACKUP + "; P=" + PANEL_BACKUP + "; " +
                 "if [ -f \"$S\" ]; then v=$(cat \"$S\" | tr -cd '0-9'); if [ -z \"$v\" ] || [ \"$v\" -le 0 ]; then v=81; fi; settings put system screen_brightness \"$v\"; rm -f \"$S\"; fi; " +
                 "if [ -w \"$B\" ] && [ -f \"$P\" ]; then v=$(cat \"$P\" | tr -cd '0-9'); if [ -z \"$v\" ] || [ \"$v\" -gt 255 ]; then v=58; fi; echo \"$v\" > \"$B\"; rm -f \"$P\"; fi; " +
-                "echo PANEL_RECOVER", "panel-recover");
+                "echo PANEL_RECOVER", "panel-recover", pendingFlag("panel"));
     }
 
     /** 恢复窗口亮度（用户碰屏幕 / 离开训练页时调用） */
@@ -2932,8 +2936,29 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) { log("wakeWindow fail " + t); }
     }
 
+    // ---- 待恢复标记：放 Keep 私有目录，App 自己能读写，不需要 su ----
+    // 冷启动时只查这几个文件；没有标记就完全跳过 recover，一次 su 都不跑。
+    static final String KA_FILES = "/data/data/com.gotokeep.keep/files";
+
+    static java.io.File pendingFlag(String name) {
+        return new java.io.File(KA_FILES, "ka_pending_" + name);
+    }
+
+    static void markPending(String name) {
+        try { pendingFlag(name).createNewFile(); }
+        catch (Throwable t) { log("markPending fail " + name + " " + t); }
+    }
+
+    static boolean hasPending(String name) {
+        try { return pendingFlag(name).exists(); }
+        catch (Throwable t) { return true; }  // 读不到就按「有尾巴」处理，宁可多补一次
+    }
+
     /** 统一的 root 命令执行。必须放子线程：waitFor 会阻塞，主线程卡住整个 UI 就冻了 */
-    void rootCmd(final String cmd, final String tag) {
+    void rootCmd(final String cmd, final String tag) { rootCmd(cmd, tag, null); }
+
+    /** clearFlag 非空时：命令成功（rc==0）后删掉它，表示这次「待恢复」已经处理完 */
+    void rootCmd(final String cmd, final String tag, final java.io.File clearFlag) {
         new Thread(new Runnable() {
             public void run() {
                 try {
@@ -2946,6 +2971,9 @@ public class MainHook implements IXposedHookLoadPackage {
                         rc = p.waitFor();
                     }
                     log(tag + " su rc=" + rc);
+                    if (rc == 0 && clearFlag != null) {
+                        try { clearFlag.delete(); } catch (Throwable ignored) {}
+                    }
                     java.io.BufferedReader br = new java.io.BufferedReader(
                             new java.io.InputStreamReader(p.getInputStream()));
                     String line;
@@ -3047,6 +3075,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 sEpsIdleOff = true;
                 log("eps: idle off (training)");
+                markPending("eps");   // 先落标记：进程被杀时下次启动补还 EPS 配置
                 rootCmd(EPS_IDLE_OFF_CMD, "eps-idle-off");
                 armEpsWatch();
             }
@@ -3092,14 +3121,14 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!sEpsIdleOff) return;
         sEpsIdleOff = false;
         log("eps: idle restore <- " + why);
-        rootCmd(EPS_IDLE_ON_CMD, "eps-idle-on");
+        rootCmd(EPS_IDLE_ON_CMD, "eps-idle-on", pendingFlag("eps"));
         // 离开训练的那一下，训练页可能还是系统眼里的「当前前台」，
         // 第一次还回去会被 EPS_IN_TRAINING 挡下。2.5 秒后再补一次：
         // 真还完了就没有备份了（EPS_NO_BAK，无副作用）；又进了训练也会被挡下。
         sMain.postDelayed(new Runnable() {
             public void run() {
                 if (sCur != null && TRAINING.equals(sCur.getClass().getName())) return;
-                rootCmd(EPS_IDLE_ON_CMD, "eps-idle-on-late");
+                rootCmd(EPS_IDLE_ON_CMD, "eps-idle-on-late", pendingFlag("eps"));
             }
         }, 2500);
     }
@@ -3107,7 +3136,7 @@ public class MainHook implements IXposedHookLoadPackage {
     /** 模块加载时自检：上次没还回去（进程被杀/关机）就补还一次。 */
     void recoverEpsIdle() {
         sEpsIdleOff = false;
-        rootCmd(EPS_IDLE_ON_CMD, "eps-recover");
+        rootCmd(EPS_IDLE_ON_CMD, "eps-recover", pendingFlag("eps"));
     }
 
     Context ctxOrNull() {

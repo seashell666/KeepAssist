@@ -5,7 +5,23 @@
 > 说明：v1.8 起才有明确的 `versionCode` 记录（9），之后的 10 / 11 / 12 / 13 / 14 / 15 依次对应 v1.9 / v2.0 / v2.1 / v2.2 / v2.3 / v2.4。
 > v1.3 ~ v1.7 属于早期开发阶段，未保留独立的版本号记录，下面按功能章节归并列出。
 
-## v2.7.2 · versionCode 20 · 2026-12-02（当前版本）
+## v2.7.3 · versionCode 21 · 2026-12-12（当前版本）
+
+把「Keep 没在用也反复拿 root、Magisk 一次次弹授权通知」从根上收掉：正常冷启动不再无条件恢复，只有上次留下尾巴时才动手。
+
+**优化**
+
+- **正常冷启动零 root 调用**：以前每次 `handleLoadPackage` 都无条件执行 `Cfg.refresh()`（su cat 配置）+ `recoverEpsIdle()` + `recoverPanel()`；而 Keep 会被网易云信推送、七鱼客服等 SDK 反复从后台拉起，一天加载上百次进程，每次都刷一串 su，Magisk 就排队弹「Keep 已被授予超级用户权限」。15 天日志统计：161 次进程加载里只有 39 次是用户真正打开，432 次 su 调用大多来自这些恢复逻辑。现在改成标记文件驱动——只有真正改过 EPS 配置（`markPending("eps")`）或压过面板亮度（`markPending("panel")`）才写 `ka_pending_eps` / `ka_pending_panel`，恢复命令返回 rc=0 后立刻删标记；启动时 `hasPending()` 为假就整段跳过，日志记 `skip (clean boot)`。
+- **Magisk 授权通知默认关闭**：`customize.sh` 写入授权表时 `notification` 位从 1 改为 0，重刷模块不会再把「Keep 已被授予超级用户权限」提示打开。root 权限本身不变（`policy=2, until=0` 永久授权），只是不再弹回执。
+- **异常场景仍能自愈**：断电、被系统杀死、恢复中途失败时标记文件会留着（读不到也按 true 处理），下次启动照样执行恢复，不会留下半截 EPS 配置或一直亮着的屏幕。
+
+**实测（f2cf833f 小米 11 / Android 13 / MIUI 14）**
+
+- `force-stop` 后冷启动：日志两条 `=== loaded ===` 后都是 `eps-recover skip (clean boot)` / `panel-recover skip (clean boot)`，整轮 0 次 su，无授权弹条。
+- 手动造 `ka_pending_eps` / `ka_pending_panel`（属主 10467）后冷启动：出现 `eps-recover su rc=0`，第二个进程 `skip`，两个标记文件均被清除，异常恢复路径有效。
+- 已装 APK：`dumpsys package` 显示 `versionCode=21`、`versionName=2.7.3`。
+
+## v2.7.2 · versionCode 20 · 2026-12-02（历史版本）
 
 把新手机真机实测剩下的 5 个问题修到可验收：练过退出后换课仍被拦回详情、训练开头按电源键会暂停、真离线下载课每个动作都报资源未加载、自动加想练仍弹底栏、手动唤醒后又一次自动黑屏。
 
